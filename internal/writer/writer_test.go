@@ -4,6 +4,7 @@
 package writer
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"testing"
@@ -11,6 +12,9 @@ import (
 	arrowlib "github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"go.uber.org/zap/zaptest"
 
 	iarrow "github.com/enterprisedb/icebergexporter/internal/arrow"
@@ -71,6 +75,19 @@ func (f *memoryFileIO) fileCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.files)
+}
+
+func (f *memoryFileIO) onlyFile(t *testing.T) []byte {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.files) != 1 {
+		t.Fatalf("expected exactly one file, got %d", len(f.files))
+	}
+	for _, data := range f.files {
+		return append([]byte(nil), data...)
+	}
+	return nil
 }
 
 func makeTracesRecord(nRows int) arrowlib.RecordBatch {
@@ -171,6 +188,60 @@ func TestWriterFlush(t *testing.T) {
 	// Should have written one Parquet file (all rows in same partition)
 	if fio.fileCount() != 1 {
 		t.Errorf("expected 1 file, got %d", fio.fileCount())
+	}
+}
+
+func TestWriterFlushWithTraceIDBloomFilter(t *testing.T) {
+	fio := newMemoryFileIO()
+	cat := iceberg.NewNoopCatalog()
+	logger := zaptest.NewLogger(t)
+
+	w := New(Config{
+		FileIO:    fio,
+		Catalog:   cat,
+		Namespace: "test",
+		BloomFilters: iarrow.BloomFilterOptions{
+			Columns:                  []string{"trace_id"},
+			FalsePositiveProbability: 0.01,
+		},
+		Logger: logger,
+	})
+	w.RegisterSchema(iarrow.TableTraces, iarrow.TracesSchema(iarrow.DefaultTracesPromoted))
+
+	rec := makeTracesRecord(10)
+	defer rec.Release()
+	if _, err := w.Flush(context.Background(), iarrow.TableTraces, []arrowlib.RecordBatch{rec}, 10); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+
+	rdr, err := file.NewParquetReader(bytes.NewReader(fio.onlyFile(t)))
+	if err != nil {
+		t.Fatalf("opening written Parquet data: %v", err)
+	}
+	defer rdr.Close()
+	rowGroup, err := rdr.GetBloomFilterReader().RowGroup(0)
+	if err != nil {
+		t.Fatalf("getting Bloom filter row group: %v", err)
+	}
+
+	traceIDFilter, err := rowGroup.GetColumnBloomFilter(5)
+	if err != nil {
+		t.Fatalf("getting trace_id Bloom filter: %v", err)
+	}
+	if traceIDFilter == nil {
+		t.Fatal("expected Bloom filter for trace_id")
+	}
+	typedFilter := metadata.TypedBloomFilter[parquet.ByteArray]{BloomFilter: traceIDFilter}
+	if !typedFilter.Check(parquet.ByteArray("00000000000000000000000000000000")) {
+		t.Error("trace_id Bloom filter reported a false negative")
+	}
+
+	spanIDFilter, err := rowGroup.GetColumnBloomFilter(6)
+	if err != nil {
+		t.Fatalf("getting span_id Bloom filter: %v", err)
+	}
+	if spanIDFilter != nil {
+		t.Error("expected no Bloom filter for unconfigured span_id")
 	}
 }
 

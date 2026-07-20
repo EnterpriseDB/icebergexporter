@@ -19,6 +19,7 @@ type Config struct {
 	Storage   StorageConfig   `mapstructure:"storage"`
 	Catalog   CatalogConfig   `mapstructure:"catalog"`
 	Buffer    BufferConfig    `mapstructure:"buffer"`
+	Parquet   ParquetConfig   `mapstructure:"parquet"`
 	Partition PartitionConfig `mapstructure:"partition"`
 	Promoted  PromotedConfig  `mapstructure:"promoted"`
 }
@@ -59,6 +60,19 @@ type BufferStorageConfig struct {
 	// Path is the root directory for disk-backed buffers. Each table gets a
 	// subdirectory underneath. Required when Type is "disk".
 	Path string `mapstructure:"path"`
+}
+
+// ParquetConfig controls the layout and metadata written to Parquet files.
+type ParquetConfig struct {
+	BloomFilters BloomFilterConfig `mapstructure:"bloom_filters"`
+}
+
+// BloomFilterConfig controls adaptive Parquet Bloom filters.
+type BloomFilterConfig struct {
+	// Columns lists fields that should have a Bloom filter when present in a
+	// table's schema. An empty list disables Bloom filters.
+	Columns                  []string `mapstructure:"columns"`
+	FalsePositiveProbability float64  `mapstructure:"false_positive_probability"`
 }
 
 // PromotedConfig allows overriding default promoted attributes per signal.
@@ -139,6 +153,19 @@ func (cfg *Config) Validate() error {
 	default:
 		return fmt.Errorf("buffer.storage.type must be \"memory\" or \"disk\", got %q", cfg.Buffer.Storage.Type)
 	}
+	if cfg.Parquet.BloomFilters.FalsePositiveProbability <= 0 || cfg.Parquet.BloomFilters.FalsePositiveProbability >= 1 {
+		return errors.New("parquet.bloom_filters.false_positive_probability must be between 0 and 1")
+	}
+	seenBloomFilters := make(map[string]struct{}, len(cfg.Parquet.BloomFilters.Columns))
+	for _, column := range cfg.Parquet.BloomFilters.Columns {
+		if strings.TrimSpace(column) == "" {
+			return errors.New("parquet.bloom_filters.columns must not contain an empty column name")
+		}
+		if _, ok := seenBloomFilters[column]; ok {
+			return fmt.Errorf("parquet.bloom_filters.columns contains duplicate column %q", column)
+		}
+		seenBloomFilters[column] = struct{}{}
+	}
 	switch cfg.Partition.Granularity {
 	case PartitionHour, PartitionDay, PartitionMonth, "":
 		// valid
@@ -164,6 +191,11 @@ func defaultConfig() *Config {
 			FlushInterval: 60 * time.Second,
 			Storage: BufferStorageConfig{
 				Type: "memory",
+			},
+		},
+		Parquet: ParquetConfig{
+			BloomFilters: BloomFilterConfig{
+				FalsePositiveProbability: 0.01,
 			},
 		},
 		Partition: PartitionConfig{

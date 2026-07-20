@@ -4,8 +4,11 @@
 package icebergexporter
 
 import (
+	"slices"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/collector/confmap"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -23,11 +26,121 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Buffer.Storage.Type != "memory" {
 		t.Errorf("expected default storage type memory, got %q", cfg.Buffer.Storage.Type)
 	}
+	if len(cfg.Parquet.BloomFilters.Columns) != 0 {
+		t.Errorf("expected Bloom filters to be disabled by default, got %v", cfg.Parquet.BloomFilters.Columns)
+	}
+	if cfg.Parquet.BloomFilters.FalsePositiveProbability != 0.01 {
+		t.Errorf("expected default Bloom filter false-positive probability 0.01, got %v", cfg.Parquet.BloomFilters.FalsePositiveProbability)
+	}
 	if cfg.Catalog.Type != "rest" {
 		t.Errorf("expected default catalog type rest, got %s", cfg.Catalog.Type)
 	}
 	if cfg.Partition.Granularity != PartitionHour {
 		t.Errorf("expected default partition granularity hour, got %s", cfg.Partition.Granularity)
+	}
+}
+
+func TestBloomFilterConfigUnmarshal(t *testing.T) {
+	cfg := defaultConfig()
+	cm := confmap.NewFromStringMap(map[string]any{
+		"parquet": map[string]any{
+			"bloom_filters": map[string]any{
+				"columns":                    []any{"trace_id", "span_id"},
+				"false_positive_probability": 0.005,
+			},
+		},
+	})
+
+	if err := cm.Unmarshal(cfg); err != nil {
+		t.Fatalf("Unmarshal() error: %v", err)
+	}
+	if !slices.Equal(cfg.Parquet.BloomFilters.Columns, []string{"trace_id", "span_id"}) {
+		t.Errorf("unexpected Bloom filter columns: %v", cfg.Parquet.BloomFilters.Columns)
+	}
+	if cfg.Parquet.BloomFilters.FalsePositiveProbability != 0.005 {
+		t.Errorf("unexpected Bloom filter false-positive probability: %v", cfg.Parquet.BloomFilters.FalsePositiveProbability)
+	}
+}
+
+func TestBloomFilterConfigAbsent(t *testing.T) {
+	cfg := defaultConfig()
+	cm := confmap.NewFromStringMap(map[string]any{
+		"partition": map[string]any{"granularity": "day"},
+	})
+
+	if err := cm.Unmarshal(cfg); err != nil {
+		t.Fatalf("Unmarshal() error: %v", err)
+	}
+	if len(cfg.Parquet.BloomFilters.Columns) != 0 {
+		t.Errorf("expected no Bloom filters when parquet config is absent, got %v", cfg.Parquet.BloomFilters.Columns)
+	}
+	if cfg.Parquet.BloomFilters.FalsePositiveProbability != 0.01 {
+		t.Errorf("expected default false-positive probability to be preserved, got %v", cfg.Parquet.BloomFilters.FalsePositiveProbability)
+	}
+}
+
+func TestValidateBloomFilters(t *testing.T) {
+	tests := []struct {
+		name    string
+		modify  func(*BloomFilterConfig)
+		wantErr bool
+	}{
+		{
+			name: "trace ID enabled",
+			modify: func(cfg *BloomFilterConfig) {
+				cfg.Columns = []string{"trace_id"}
+			},
+		},
+		{
+			name: "multiple columns enabled",
+			modify: func(cfg *BloomFilterConfig) {
+				cfg.Columns = []string{"trace_id", "span_id"}
+				cfg.FalsePositiveProbability = 0.001
+			},
+		},
+		{
+			name: "zero false-positive probability",
+			modify: func(cfg *BloomFilterConfig) {
+				cfg.FalsePositiveProbability = 0
+			},
+			wantErr: true,
+		},
+		{
+			name: "false-positive probability of one",
+			modify: func(cfg *BloomFilterConfig) {
+				cfg.FalsePositiveProbability = 1
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty column name",
+			modify: func(cfg *BloomFilterConfig) {
+				cfg.Columns = []string{"trace_id", ""}
+			},
+			wantErr: true,
+		},
+		{
+			name: "duplicate column",
+			modify: func(cfg *BloomFilterConfig) {
+				cfg.Columns = []string{"trace_id", "trace_id"}
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Storage.Endpoint = "http://localhost:9000"
+			cfg.Storage.Bucket = "test"
+			cfg.Catalog.Type = "noop"
+			tt.modify(&cfg.Parquet.BloomFilters)
+
+			err := cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
 	}
 }
 

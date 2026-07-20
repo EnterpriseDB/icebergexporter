@@ -218,6 +218,12 @@ exporters:
         type: memory                    # "memory" (default) or "disk".
         path: /var/lib/icebergexporter/buffer  # Root dir for disk-backed buffer. Required if type=disk.
 
+    parquet:
+      bloom_filters:
+        columns:                        # Columns to filter when present. Default: [] (disabled)
+          - trace_id
+        false_positive_probability: 0.01  # Must be greater than 0 and less than 1. Default: 0.01
+
     partition:
       granularity: hour                 # Partition time resolution: "hour", "day", or "month". Default: "hour"
 
@@ -230,6 +236,12 @@ exporters:
       metrics:
         - service.name
 ```
+
+Parquet Bloom filters are disabled by default. They can reduce file reads for
+point lookups such as `trace_id = ...` when the query engine supports Parquet
+Bloom-filter pruning. Add `span_id` or other top-level columns as needed. The
+writer uses adaptive sizing with Arrow's 1 MiB maximum per filtered column
+chunk; configured columns absent from a table are ignored.
 
 ### Catalog modes
 

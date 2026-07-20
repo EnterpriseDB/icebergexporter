@@ -15,15 +15,23 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
-// WriteParquet serialises an Arrow record to Parquet bytes using the given compression.
-func WriteParquet(rec arrow.RecordBatch, compression compress.Compression) ([]byte, error) {
-	var buf bytes.Buffer
+// BloomFilterOptions controls adaptive Bloom filters written to Parquet column chunks.
+type BloomFilterOptions struct {
+	Columns                  []string
+	FalsePositiveProbability float64
+}
 
-	writerProps := parquet.NewWriterProperties(
-		parquet.WithCompression(compression),
-		parquet.WithDictionaryDefault(true),
-		parquet.WithStats(true),
-	)
+// Clone returns an independent copy of the options.
+func (o BloomFilterOptions) Clone() BloomFilterOptions {
+	o.Columns = append([]string(nil), o.Columns...)
+	return o
+}
+
+// WriteParquet serialises an Arrow record to Parquet bytes using the given compression.
+// Bloom filters are written only for configured columns present in the record schema.
+func WriteParquet(rec arrow.RecordBatch, compression compress.Compression, bloomFilters BloomFilterOptions) ([]byte, error) {
+	var buf bytes.Buffer
+	writerProps := parquetWriterProperties(rec.Schema(), compression, bloomFilters)
 	arrowProps := pqarrow.DefaultWriterProps()
 
 	writer, err := pqarrow.NewFileWriter(rec.Schema(), &buf, writerProps, arrowProps)
@@ -41,6 +49,27 @@ func WriteParquet(rec arrow.RecordBatch, compression compress.Compression) ([]by
 	}
 
 	return buf.Bytes(), nil
+}
+
+// parquetWriterProperties enables adaptive Bloom filters for configured columns
+// that are present in the record schema; absent columns are ignored.
+func parquetWriterProperties(schema *arrow.Schema, compression compress.Compression, bloomFilters BloomFilterOptions) *parquet.WriterProperties {
+	props := []parquet.WriterProperty{
+		parquet.WithCompression(compression),
+		parquet.WithDictionaryDefault(true),
+		parquet.WithStats(true),
+	}
+	for _, column := range bloomFilters.Columns {
+		if !schema.HasField(column) {
+			continue
+		}
+		props = append(props,
+			parquet.WithBloomFilterEnabledFor(column, true),
+			parquet.WithAdaptiveBloomFilterEnabledFor(column, true),
+			parquet.WithBloomFilterFPPFor(column, bloomFilters.FalsePositiveProbability),
+		)
+	}
+	return parquet.NewWriterProperties(props...)
 }
 
 // MergeRecords concatenates multiple Arrow records with the same schema into one.

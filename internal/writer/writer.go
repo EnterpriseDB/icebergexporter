@@ -29,12 +29,13 @@ var TimestampColumns = map[string]string{
 // Writer orchestrates the flush path: merge records → split by partition →
 // write Parquet → upload to S3 → commit to Iceberg catalog.
 type Writer struct {
-	fileIO      iceberg.FileIO
-	catalog     iceberg.Catalog
-	namespace   string
-	granularity iarrow.Granularity
-	logger      *zap.Logger
-	alloc       memory.Allocator
+	fileIO       iceberg.FileIO
+	catalog      iceberg.Catalog
+	namespace    string
+	granularity  iarrow.Granularity
+	bloomFilters iarrow.BloomFilterOptions
+	logger       *zap.Logger
+	alloc        memory.Allocator
 
 	// schemas caches the Arrow schema per table for EnsureTable calls.
 	schemas map[string]*arrowlib.Schema
@@ -42,11 +43,12 @@ type Writer struct {
 
 // Config holds Writer configuration.
 type Config struct {
-	FileIO      iceberg.FileIO
-	Catalog     iceberg.Catalog
-	Namespace   string
-	Granularity iarrow.Granularity
-	Logger      *zap.Logger
+	FileIO       iceberg.FileIO
+	Catalog      iceberg.Catalog
+	Namespace    string
+	Granularity  iarrow.Granularity
+	BloomFilters iarrow.BloomFilterOptions
+	Logger       *zap.Logger
 }
 
 // New creates a new Writer.
@@ -56,13 +58,14 @@ func New(cfg Config) *Writer {
 		g = iarrow.GranularityHour
 	}
 	return &Writer{
-		fileIO:      cfg.FileIO,
-		catalog:     cfg.Catalog,
-		namespace:   cfg.Namespace,
-		granularity: g,
-		logger:      cfg.Logger,
-		alloc:       memory.DefaultAllocator,
-		schemas:     make(map[string]*arrowlib.Schema),
+		fileIO:       cfg.FileIO,
+		catalog:      cfg.Catalog,
+		namespace:    cfg.Namespace,
+		granularity:  g,
+		bloomFilters: cfg.BloomFilters.Clone(),
+		logger:       cfg.Logger,
+		alloc:        memory.DefaultAllocator,
+		schemas:      make(map[string]*arrowlib.Schema),
 	}
 }
 
@@ -118,7 +121,7 @@ func (w *Writer) Flush(ctx context.Context, table string, records []arrowlib.Rec
 	var dataFiles []iceberg.DataFile
 
 	for _, part := range partitions {
-		data, err := iarrow.WriteParquet(part.Record, iarrow.DefaultCompression())
+		data, err := iarrow.WriteParquet(part.Record, iarrow.DefaultCompression(), w.bloomFilters)
 		if err != nil {
 			return totalBytes, fmt.Errorf("writing parquet for partition %s: %w", part.Key.HivePath(), err)
 		}

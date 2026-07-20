@@ -94,7 +94,11 @@ func (e *icebergExporter) start(ctx context.Context, host component.Host) error 
 		Catalog:     cat,
 		Namespace:   e.cfg.Catalog.Namespace,
 		Granularity: granularity,
-		Logger:      e.logger,
+		BloomFilters: iarrow.BloomFilterOptions{
+			Columns:                  e.cfg.Parquet.BloomFilters.Columns,
+			FalsePositiveProbability: e.cfg.Parquet.BloomFilters.FalsePositiveProbability,
+		},
+		Logger: e.logger,
 	})
 
 	// Register schemas
