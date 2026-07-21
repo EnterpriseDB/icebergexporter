@@ -81,16 +81,62 @@ The buffer keeps records on one of two backends, selected via
 - **`memory` (default):** records sit in RAM until flush. Lowest overhead;
   records in flight are lost if the process crashes.
 - **`disk`:** records are serialised to Arrow IPC stream files on local disk
-  and survive **process crashes** (kernel page cache is not `fsync`ed, so OS
-  crash or power loss can still lose unflushed records). The active stream
-  is rotated to a new pending file on every drain; pending files are deleted
-  only when their flush succeeds. On startup, any orphaned active stream is
-  recovered as a pending file. Requires `buffer.storage.path` for the root
-  directory; each table gets a subdirectory underneath. The directory is
-  flock-protected against multi-process access.
+  and survive **process crashes**. By default, the kernel page cache is not
+  synchronised, so an OS crash or power loss can still lose unflushed records.
+  Set `buffer.storage.fsync: true` to synchronise every appended Arrow record
+  batch and directory transition before it can be acknowledged, at the cost
+  of additional write latency. The active stream is rotated to a new pending
+  file on every drain; pending files are deleted only when their flush succeeds.
+  On startup, any orphaned active stream is recovered as a pending file.
+  Requires `buffer.storage.path` for the root directory; each table gets a
+  subdirectory underneath. The directory is flock-protected against
+  multi-process access.
 
 Disk-backed buffering is the right choice for hour-scale `flush_interval`
 values or any deployment where in-flight data must survive process restarts.
+
+#### Pipeline durability
+
+For a durable handoff between Collectors, run a separate upstream Collector
+with a persistent OTLP sending queue backed by `file_storage`:
+
+```yaml
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/queue
+    create_directory: true
+    fsync: true
+
+exporters:
+  otlp/iceberg:
+    endpoint: iceberg-collector:4317
+    sending_queue:
+      enabled: true
+      storage: file_storage
+
+service:
+  extensions: [file_storage]
+```
+
+Configure the Collector hosting this exporter to acknowledge the OTLP request
+only after the batch has been synchronised to its own disk buffer:
+
+```yaml
+exporters:
+  iceberg:
+    buffer:
+      storage:
+        type: disk
+        path: /var/lib/icebergexporter/buffer
+        fsync: true
+```
+
+The OTLP exporter and `file_storage` extension belong to the upstream
+Collector; defining the extension alongside this Iceberg exporter alone does
+not create a persistent queue. Avoid an in-memory `batch` processor before the
+Iceberg exporter in the receiving Collector, because it can acknowledge data
+before the exporter has persisted it. See the OpenTelemetry Collector
+[persistent storage (WAL) documentation](https://opentelemetry.io/docs/collector/resiliency/#persistent-storage-write-ahead-log---wal).
 
 ## Quickstart
 
@@ -217,6 +263,7 @@ exporters:
       storage:
         type: memory                    # "memory" (default) or "disk".
         path: /var/lib/icebergexporter/buffer  # Root dir for disk-backed buffer. Required if type=disk.
+        fsync: false                    # Sync each disk-buffer append and directory change. Default: false.
 
     partition:
       granularity: hour                 # Partition time resolution: "hour", "day", or "month". Default: "hour"

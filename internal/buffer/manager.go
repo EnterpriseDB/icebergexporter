@@ -41,6 +41,10 @@ type StorageOptions struct {
 	// Path is the root directory for disk-backed buffers. Each table gets a
 	// subdirectory underneath. Required when Type is StorageDisk.
 	Path string
+
+	// Fsync synchronises each appended record batch and directory metadata to disk.
+	// It applies only when Type is StorageDisk and trades write latency for durability.
+	Fsync bool
 }
 
 // ManagerOptions configures a Manager.
@@ -249,7 +253,7 @@ func (m *Manager) newStoreFor(table string) (recordStore, error) {
 	switch m.opts.Storage.Type {
 	case StorageDisk:
 		dir := filepath.Join(m.opts.Storage.Path, sanitiseTableName(table))
-		return newDiskStore(dir, m.allocator, m.logger.With(zap.String("table", table)))
+		return newDiskStore(dir, m.opts.Storage.Fsync, m.allocator, m.logger.With(zap.String("table", table)))
 	default: // StorageMemory or empty
 		return newMemStore(), nil
 	}

@@ -6,6 +6,8 @@ package icebergexporter
 import (
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/collector/confmap"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -23,11 +25,33 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Buffer.Storage.Type != "memory" {
 		t.Errorf("expected default storage type memory, got %q", cfg.Buffer.Storage.Type)
 	}
+	if cfg.Buffer.Storage.Fsync {
+		t.Error("expected fsync to be disabled by default")
+	}
 	if cfg.Catalog.Type != "rest" {
 		t.Errorf("expected default catalog type rest, got %s", cfg.Catalog.Type)
 	}
 	if cfg.Partition.Granularity != PartitionHour {
 		t.Errorf("expected default partition granularity hour, got %s", cfg.Partition.Granularity)
+	}
+}
+
+func TestBufferStorageFsyncConfig(t *testing.T) {
+	cfg := defaultConfig()
+	conf := confmap.NewFromStringMap(map[string]any{
+		"buffer": map[string]any{
+			"storage": map[string]any{
+				"type":  "disk",
+				"path":  "/tmp/buf",
+				"fsync": true,
+			},
+		},
+	})
+	if err := conf.Unmarshal(cfg); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	if !cfg.Buffer.Storage.Fsync {
+		t.Error("expected buffer.storage.fsync to be enabled")
 	}
 }
 
@@ -88,6 +112,15 @@ func TestValidateBufferStorage(t *testing.T) {
 				cfg.Storage.Bucket = "test"
 				cfg.Catalog.URI = "http://localhost:19120"
 				cfg.Buffer.Storage = BufferStorageConfig{Type: "disk", Path: "/tmp/buf"}
+			},
+		},
+		{
+			name: "disk storage with fsync ok",
+			modify: func(cfg *Config) {
+				cfg.Storage.Endpoint = "http://localhost:9000"
+				cfg.Storage.Bucket = "test"
+				cfg.Catalog.URI = "http://localhost:19120"
+				cfg.Buffer.Storage = BufferStorageConfig{Type: "disk", Path: "/tmp/buf", Fsync: true}
 			},
 		},
 		{

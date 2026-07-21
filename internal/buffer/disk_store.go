@@ -52,6 +52,17 @@ const (
 
 var pendingFilenameRE = regexp.MustCompile(`^pending-(\d+)\.ipc$`)
 
+// syncDirectory persists directory-entry changes such as creates, renames,
+// and removals after the affected file data has been synchronised.
+func syncDirectory(path string) error {
+	dir, err := os.Open(path) // #nosec G304 -- path is the configured spill directory.
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
 // pendingFile is a sealed record file awaiting flush.
 type pendingFile struct {
 	path      string
@@ -89,14 +100,23 @@ func schemaFieldList(s *arrow.Schema) string {
 // fresh pending file, and existing pending files roll into the drained set so
 // the next Drain picks them up.
 //
+// When fsync is enabled, each appended Arrow record batch is synchronised
+// before Append returns. Directory metadata is also synchronised after file
+// creation, rotation, recovery, and removal. This improves durability across
+// OS crashes and power loss at the cost of write latency.
+//
 // Concurrency is provided by the enclosing SignalBuffer's mu and flushMu;
 // diskStore itself is not internally synchronised. Cross-process exclusion
 // is enforced by an exclusive flock on <dir>/.lock taken at construction
 // and held until Close.
 type diskStore struct {
-	dir    string
-	lock   *flock.Flock
-	logger *zap.Logger
+	dir             string
+	lock            *flock.Flock
+	logger          *zap.Logger
+	fsync           bool
+	fileSync        func(*os.File) error
+	directorySync   func(string) error
+	activeDirSynced bool
 
 	activeFile   *os.File
 	activeWriter *ipc.Writer
@@ -118,7 +138,7 @@ type diskStore struct {
 // recovered into the drained set.
 //
 // logger may be nil; if nil, no operational warnings are emitted.
-func newDiskStore(dir string, alloc memory.Allocator, logger *zap.Logger) (*diskStore, error) {
+func newDiskStore(dir string, fsync bool, alloc memory.Allocator, logger *zap.Logger) (*diskStore, error) {
 	if alloc == nil {
 		alloc = memory.DefaultAllocator
 	}
@@ -140,10 +160,13 @@ func newDiskStore(dir string, alloc memory.Allocator, logger *zap.Logger) (*disk
 	}
 
 	s := &diskStore{
-		dir:    dir,
-		lock:   lk,
-		alloc:  alloc,
-		logger: logger,
+		dir:           dir,
+		lock:          lk,
+		alloc:         alloc,
+		logger:        logger,
+		fsync:         fsync,
+		fileSync:      func(file *os.File) error { return file.Sync() },
+		directorySync: syncDirectory,
 	}
 	if err := s.recover(); err != nil {
 		_ = lk.Unlock()
@@ -151,6 +174,7 @@ func newDiskStore(dir string, alloc memory.Allocator, logger *zap.Logger) (*disk
 	}
 	s.logger.Info("disk-backed buffer ready",
 		zap.String("dir", dir),
+		zap.Bool("fsync", fsync),
 		zap.Int("recovered_pending_files", len(s.drainingFiles)),
 		zap.Int64("recovered_rows", s.drainingRows),
 		zap.Int64("recovered_bytes", s.drainingBytes),
@@ -213,6 +237,11 @@ func (s *diskStore) recover() error {
 		if err := os.Rename(activePath, target); err != nil {
 			return fmt.Errorf("promote orphaned active.ipc: %w", err)
 		}
+		if s.fsync {
+			if err := s.directorySync(s.dir); err != nil {
+				return fmt.Errorf("sync spill directory after recovering active file: %w", err)
+			}
+		}
 		s.logger.Info("recovered orphaned active stream",
 			zap.String("dir", s.dir),
 			zap.String("promoted_to", filepath.Base(target)),
@@ -263,6 +292,17 @@ func (s *diskStore) Append(rec arrow.RecordBatch) error {
 		return fmt.Errorf("write to active stream: %w", err)
 	}
 	s.activeRows += rec.NumRows()
+	if s.fsync {
+		if err := s.fileSync(s.activeFile); err != nil {
+			return fmt.Errorf("sync active file after append: %w", err)
+		}
+		if !s.activeDirSynced {
+			if err := s.directorySync(s.dir); err != nil {
+				return fmt.Errorf("sync spill directory after creating active file: %w", err)
+			}
+			s.activeDirSynced = true
+		}
+	}
 	return nil
 }
 
@@ -294,6 +334,7 @@ func (s *diskStore) openActive(schema *arrow.Schema) error {
 	s.activeWriter = w
 	s.activeSchema = schema
 	s.activeRows = 0
+	s.activeDirSynced = false
 	return nil
 }
 
@@ -337,10 +378,20 @@ func (s *diskStore) Drain() ([]arrow.RecordBatch, int64, func(), error) {
 		s.drainingRows = 0
 		s.drainingBytes = 0
 
+		removed := false
 		for _, pf := range snapshot {
 			if err := os.Remove(pf.path); err != nil && !os.IsNotExist(err) {
 				s.logger.Error("failed to remove committed pending file; recovery may re-flush",
 					zap.String("path", pf.path),
+					zap.Error(err))
+			} else if err == nil {
+				removed = true
+			}
+		}
+		if s.fsync && removed {
+			if err := s.directorySync(s.dir); err != nil {
+				s.logger.Error("failed to sync spill directory after removing committed files; recovery may re-flush",
+					zap.String("dir", s.dir),
 					zap.Error(err))
 			}
 		}
@@ -352,6 +403,11 @@ func (s *diskStore) Drain() ([]arrow.RecordBatch, int64, func(), error) {
 func (s *diskStore) rotateActive() error {
 	if err := s.activeWriter.Close(); err != nil {
 		return fmt.Errorf("close active writer: %w", err)
+	}
+	if s.fsync {
+		if err := s.fileSync(s.activeFile); err != nil {
+			return fmt.Errorf("sync active file before rotation: %w", err)
+		}
 	}
 	if err := s.activeFile.Close(); err != nil {
 		return fmt.Errorf("close active file: %w", err)
@@ -380,17 +436,32 @@ func (s *diskStore) rotateActive() error {
 	s.activeFile = nil
 	s.activeSchema = nil
 	s.activeRows = 0
+	s.activeDirSynced = false
+
+	if s.fsync {
+		if err := s.directorySync(s.dir); err != nil {
+			return fmt.Errorf("sync spill directory after rotation: %w", err)
+		}
+	}
 	return nil
 }
 
 func (s *diskStore) closeActiveDiscarding() {
 	_ = s.activeWriter.Close()
 	_ = s.activeFile.Close()
-	_ = os.Remove(filepath.Join(s.dir, activeFilename))
+	removed := os.Remove(filepath.Join(s.dir, activeFilename)) == nil
+	if s.fsync && removed {
+		if err := s.directorySync(s.dir); err != nil {
+			s.logger.Warn("failed to sync spill directory after discarding active file",
+				zap.String("dir", s.dir),
+				zap.Error(err))
+		}
+	}
 	s.activeWriter = nil
 	s.activeFile = nil
 	s.activeSchema = nil
 	s.activeRows = 0
+	s.activeDirSynced = false
 }
 
 func (s *diskStore) Rows() int64 {
@@ -403,8 +474,30 @@ func (s *diskStore) IsEmpty() bool {
 
 func (s *diskStore) Close() {
 	if s.activeWriter != nil {
-		_ = s.activeWriter.Close()
-		_ = s.activeFile.Close()
+		if err := s.activeWriter.Close(); err != nil {
+			s.logger.Error("failed to close active writer",
+				zap.String("dir", s.dir),
+				zap.Error(err))
+		}
+		if s.fsync {
+			if err := s.fileSync(s.activeFile); err != nil {
+				s.logger.Error("failed to sync active file during close",
+					zap.String("dir", s.dir),
+					zap.Error(err))
+			}
+		}
+		if err := s.activeFile.Close(); err != nil {
+			s.logger.Error("failed to close active file",
+				zap.String("dir", s.dir),
+				zap.Error(err))
+		}
+		if s.fsync && !s.activeDirSynced {
+			if err := s.directorySync(s.dir); err != nil {
+				s.logger.Error("failed to sync spill directory during close",
+					zap.String("dir", s.dir),
+					zap.Error(err))
+			}
+		}
 		s.activeWriter = nil
 		s.activeFile = nil
 		// active.ipc remains on disk for recovery on next startup.

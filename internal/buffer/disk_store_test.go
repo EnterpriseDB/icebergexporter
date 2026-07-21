@@ -17,8 +17,12 @@ import (
 )
 
 func mustNewDiskStore(t *testing.T, dir string) *diskStore {
+	return mustNewDiskStoreWithFsync(t, dir, false)
+}
+
+func mustNewDiskStoreWithFsync(t *testing.T, dir string, fsync bool) *diskStore {
 	t.Helper()
-	s, err := newDiskStore(dir, memory.DefaultAllocator, zaptest.NewLogger(t))
+	s, err := newDiskStore(dir, fsync, memory.DefaultAllocator, zaptest.NewLogger(t))
 	if err != nil {
 		t.Fatalf("newDiskStore: %v", err)
 	}
@@ -337,15 +341,149 @@ func TestDiskStoreDirectoryLockExclusive(t *testing.T) {
 	defer store1.Close()
 
 	// Second open against the same dir must fail — the lock is held.
-	if _, err := newDiskStore(dir, memory.DefaultAllocator, zaptest.NewLogger(t)); err == nil {
+	if _, err := newDiskStore(dir, false, memory.DefaultAllocator, zaptest.NewLogger(t)); err == nil {
 		t.Fatal("expected second newDiskStore on locked dir to fail, got nil")
 	}
 
 	// After the first store closes, a new open must succeed.
 	store1.Close()
-	store2, err := newDiskStore(dir, memory.DefaultAllocator, zaptest.NewLogger(t))
+	store2, err := newDiskStore(dir, false, memory.DefaultAllocator, zaptest.NewLogger(t))
 	if err != nil {
 		t.Fatalf("re-open after close failed: %v", err)
 	}
 	store2.Close()
+}
+
+func TestDiskStoreFsyncPersistenceBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewDiskStoreWithFsync(t, dir, true)
+	defer store.Close()
+
+	fileSyncs := 0
+	store.fileSync = func(file *os.File) error {
+		fileSyncs++
+		return file.Sync()
+	}
+	directorySyncs := 0
+	store.directorySync = func(path string) error {
+		directorySyncs++
+		return syncDirectory(path)
+	}
+
+	rec := makeTestRecord(5)
+	defer rec.Release()
+	if err := store.Append(rec); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if fileSyncs != 1 || directorySyncs != 1 {
+		t.Fatalf("after Append: file syncs=%d, directory syncs=%d; want 1 each", fileSyncs, directorySyncs)
+	}
+
+	records, rows, commit, err := store.Drain()
+	if err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	defer func() {
+		for _, record := range records {
+			record.Release()
+		}
+	}()
+	if rows != 5 {
+		t.Fatalf("Drain rows=%d, want 5", rows)
+	}
+	if fileSyncs != 2 || directorySyncs != 2 {
+		t.Fatalf("after Drain: file syncs=%d, directory syncs=%d; want 2 each", fileSyncs, directorySyncs)
+	}
+
+	commit()
+	if directorySyncs != 3 {
+		t.Fatalf("after commit: directory syncs=%d, want 3", directorySyncs)
+	}
+}
+
+func TestDiskStoreFsyncDisabledDoesNotSync(t *testing.T) {
+	store := mustNewDiskStore(t, t.TempDir())
+	defer store.Close()
+
+	syncErr := errors.New("sync should not be called")
+	store.fileSync = func(*os.File) error { return syncErr }
+	store.directorySync = func(string) error { return syncErr }
+
+	rec := makeTestRecord(5)
+	defer rec.Release()
+	if err := store.Append(rec); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	records, _, commit, err := store.Drain()
+	if err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	for _, record := range records {
+		record.Release()
+	}
+	commit()
+}
+
+func TestDiskStoreFsyncAppendErrorIsReturned(t *testing.T) {
+	store := mustNewDiskStoreWithFsync(t, t.TempDir(), true)
+	defer store.Close()
+
+	syncErr := errors.New("simulated file sync failure")
+	fileSync := store.fileSync
+	store.fileSync = func(*os.File) error { return syncErr }
+
+	rec := makeTestRecord(5)
+	defer rec.Release()
+	err := store.Append(rec)
+	store.fileSync = fileSync
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("Append error=%v, want wrapped sync error", err)
+	}
+	if store.Rows() != 5 {
+		t.Fatalf("Rows=%d, want written rows retained for recovery", store.Rows())
+	}
+}
+
+func TestDiskStoreFsyncRotationErrorKeepsPendingFile(t *testing.T) {
+	dir := t.TempDir()
+	store := mustNewDiskStoreWithFsync(t, dir, true)
+	defer store.Close()
+
+	syncErr := errors.New("simulated directory sync failure")
+	directorySyncs := 0
+	store.directorySync = func(path string) error {
+		directorySyncs++
+		if directorySyncs == 2 {
+			return syncErr
+		}
+		return syncDirectory(path)
+	}
+
+	rec := makeTestRecord(5)
+	defer rec.Release()
+	if err := store.Append(rec); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if _, _, _, err := store.Drain(); !errors.Is(err, syncErr) {
+		t.Fatalf("Drain error=%v, want wrapped sync error", err)
+	}
+	if store.Rows() != 5 {
+		t.Fatalf("Rows=%d, want 5 after failed rotation sync", store.Rows())
+	}
+	if got := len(listPendingFiles(t, dir)); got != 1 {
+		t.Fatalf("pending files=%d, want 1", got)
+	}
+
+	store.directorySync = syncDirectory
+	records, rows, commit, err := store.Drain()
+	if err != nil {
+		t.Fatalf("retry Drain: %v", err)
+	}
+	for _, record := range records {
+		record.Release()
+	}
+	if rows != 5 {
+		t.Fatalf("retry Drain rows=%d, want 5", rows)
+	}
+	commit()
 }

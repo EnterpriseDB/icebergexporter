@@ -53,12 +53,16 @@ type BufferConfig struct {
 // before flushing to Iceberg.
 type BufferStorageConfig struct {
 	// Type selects the backend. "memory" (default) keeps records in RAM;
-	// "disk" persists records to local files for durability across crashes.
+	// "disk" persists records to local files across process restarts.
 	Type string `mapstructure:"type"`
 
 	// Path is the root directory for disk-backed buffers. Each table gets a
 	// subdirectory underneath. Required when Type is "disk".
 	Path string `mapstructure:"path"`
+
+	// Fsync synchronises each appended record batch and directory metadata to disk.
+	// It applies only when Type is "disk" and trades write latency for durability.
+	Fsync bool `mapstructure:"fsync"`
 }
 
 // PromotedConfig allows overriding default promoted attributes per signal.

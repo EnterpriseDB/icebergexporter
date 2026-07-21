@@ -119,8 +119,9 @@ func (e *icebergExporter) start(ctx context.Context, host component.Host) error 
 		MaxSizeBytes:  int64(e.cfg.Buffer.MaxSize),
 		FlushInterval: e.cfg.Buffer.FlushInterval,
 		Storage: buffer.StorageOptions{
-			Type: buffer.StorageType(e.cfg.Buffer.Storage.Type),
-			Path: e.cfg.Buffer.Storage.Path,
+			Type:  buffer.StorageType(e.cfg.Buffer.Storage.Type),
+			Path:  e.cfg.Buffer.Storage.Path,
+			Fsync: e.cfg.Buffer.Storage.Fsync,
 		},
 		Telemetry: tb,
 	}, e.writer.Flush, e.logger)

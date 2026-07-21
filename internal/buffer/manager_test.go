@@ -261,6 +261,34 @@ func TestManagerWithDiskStorage(t *testing.T) {
 	}
 }
 
+func TestManagerPassesFsyncToDiskStore(t *testing.T) {
+	mgr, err := NewManager(ManagerOptions{
+		FlushInterval: time.Hour,
+		Storage: StorageOptions{
+			Type:  StorageDisk,
+			Path:  t.TempDir(),
+			Fsync: true,
+		},
+	}, nil, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	store, err := mgr.newStoreFor("otel_traces")
+	if err != nil {
+		t.Fatalf("newStoreFor: %v", err)
+	}
+	defer store.Close()
+
+	disk, ok := store.(*diskStore)
+	if !ok {
+		t.Fatalf("expected *diskStore, got %T", store)
+	}
+	if !disk.fsync {
+		t.Error("expected fsync to be enabled on disk store")
+	}
+}
+
 func TestManagerStartIsIdempotent(t *testing.T) {
 	flushFn := func(_ context.Context, _ string, _ []arrow.RecordBatch, _ int64) (int64, error) {
 		return 0, nil
