@@ -5,6 +5,7 @@ package writer
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 
@@ -21,6 +22,15 @@ import (
 type memoryFileIO struct {
 	mu    sync.Mutex
 	files map[string][]byte
+}
+
+type locationCatalog struct {
+	*iceberg.NoopCatalog
+	location string
+}
+
+func (c *locationCatalog) EnsureTable(_ context.Context, _, _ string, _ *arrowlib.Schema) (string, error) {
+	return c.location, nil
 }
 
 func newMemoryFileIO() *memoryFileIO {
@@ -64,6 +74,9 @@ func (f *memoryFileIO) Delete(_ context.Context, path string) error {
 }
 
 func (f *memoryFileIO) URI(path string) string {
+	if strings.Contains(path, "://") {
+		return path
+	}
 	return "mem://" + path
 }
 
@@ -171,6 +184,35 @@ func TestWriterFlush(t *testing.T) {
 	// Should have written one Parquet file (all rows in same partition)
 	if fio.fileCount() != 1 {
 		t.Errorf("expected 1 file, got %d", fio.fileCount())
+	}
+}
+
+func TestWriterFlushUsesCatalogTableLocation(t *testing.T) {
+	fio := newMemoryFileIO()
+	location := "s3://otel-data/iceberg/warehouse-id/table-id"
+	cat := &locationCatalog{NoopCatalog: iceberg.NewNoopCatalog(), location: location}
+	w := New(Config{
+		FileIO:    fio,
+		Catalog:   cat,
+		Namespace: "test",
+		Logger:    zaptest.NewLogger(t),
+	})
+	w.RegisterSchema(iarrow.TableTraces, iarrow.TracesSchema(iarrow.DefaultTracesPromoted))
+
+	rec := makeTracesRecord(1)
+	defer rec.Release()
+	if _, err := w.Flush(context.Background(), iarrow.TableTraces, []arrowlib.RecordBatch{rec}, 1); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+
+	if fio.fileCount() != 1 {
+		t.Fatalf("written file count = %d, want 1", fio.fileCount())
+	}
+	for path := range fio.files {
+		wantPrefix := location + "/data/year=2024/month=03/day=03/hour=00/"
+		if !strings.HasPrefix(path, wantPrefix) {
+			t.Errorf("written path = %q, want prefix %q", path, wantPrefix)
+		}
 	}
 }
 

@@ -44,3 +44,27 @@ func TestS3FileIOURINoPrefix(t *testing.T) {
 		t.Errorf("URI() = %s, want %s", got, want)
 	}
 }
+
+func TestS3FileIOAbsoluteURI(t *testing.T) {
+	fio := &S3FileIO{bucket: "otel-data", prefix: "iceberg"}
+	path := "s3://otel-data/iceberg/table-id/data/file.parquet"
+
+	bucket, key, err := fio.resolveObject(path)
+	if err != nil {
+		t.Fatalf("resolveObject() error: %v", err)
+	}
+	if bucket != "otel-data" || key != "iceberg/table-id/data/file.parquet" {
+		t.Errorf("resolveObject() = (%q, %q), want (%q, %q)",
+			bucket, key, "otel-data", "iceberg/table-id/data/file.parquet")
+	}
+	if got := fio.URI(path); got != path {
+		t.Errorf("URI() = %q, want %q", got, path)
+	}
+}
+
+func TestS3FileIORejectsAbsoluteURIForDifferentBucket(t *testing.T) {
+	fio := &S3FileIO{bucket: "otel-data", prefix: "iceberg"}
+	if _, _, err := fio.resolveObject("s3://other-bucket/path/file.parquet"); err == nil {
+		t.Fatal("resolveObject() expected bucket mismatch error")
+	}
+}

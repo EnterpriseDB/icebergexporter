@@ -29,8 +29,9 @@ type Catalog interface {
 	EnsureNamespace(ctx context.Context, namespace string) error
 
 	// EnsureTable creates the table if it doesn't exist, using the given Arrow
-	// schema to derive the Iceberg schema. A no-op if the table already exists.
-	EnsureTable(ctx context.Context, namespace, table string, schema *arrowlib.Schema) error
+	// schema to derive the Iceberg schema, and returns its storage location. A
+	// catalog without managed table locations may return an empty location.
+	EnsureTable(ctx context.Context, namespace, table string, schema *arrowlib.Schema) (string, error)
 
 	// AppendDataFiles atomically appends data files to the table.
 	AppendDataFiles(ctx context.Context, namespace, table string, files []DataFile) error

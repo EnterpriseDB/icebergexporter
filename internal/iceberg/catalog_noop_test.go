@@ -21,8 +21,10 @@ func TestNoopCatalog(t *testing.T) {
 	schema := arrowlib.NewSchema([]arrowlib.Field{
 		{Name: "val", Type: arrowlib.PrimitiveTypes.Int64},
 	}, nil)
-	if err := cat.EnsureTable(ctx, "test", "table", schema); err != nil {
+	if location, err := cat.EnsureTable(ctx, "test", "table", schema); err != nil {
 		t.Errorf("EnsureTable: %v", err)
+	} else if location != "" {
+		t.Errorf("EnsureTable location = %q, want empty", location)
 	}
 
 	if err := cat.AppendDataFiles(ctx, "test", "table", []DataFile{

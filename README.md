@@ -29,12 +29,12 @@ Signals are written to the following tables:
 
 Each table is partitioned by time on its timestamp column
 (`start_time_unix_nano` for traces, `time_unix_nano` for logs and metrics) using
-Hive-style paths. The partition granularity is configurable (`hour`, `day`, or
-`month`; default `hour`):
+Hive-style paths beneath each table's storage location. The partition
+granularity is configurable (`hour`, `day`, or `month`; default `hour`):
 
-- **Hour:** `{table}/data/year=2025/month=03/day=02/hour=14/{uuid}.parquet`
-- **Day:** `{table}/data/year=2025/month=03/day=02/{uuid}.parquet`
-- **Month:** `{table}/data/year=2025/month=03/{uuid}.parquet`
+- **Hour:** `{table-location}/data/year=2025/month=03/day=02/hour=14/{uuid}.parquet`
+- **Day:** `{table-location}/data/year=2025/month=03/day=02/{uuid}.parquet`
+- **Month:** `{table-location}/data/year=2025/month=03/{uuid}.parquet`
 
 ### Query flexibility
 
@@ -111,9 +111,9 @@ This starts:
   `catalog.type: rest` to commit Iceberg metadata via Lakekeeper
 - **telemetrygen** — generates traces (10/s), metrics (20/s), and logs (20/s)
 
-After ~30 seconds, Parquet files appear in MinIO under
-`otel-data/iceberg/otel_traces/data/...`. Browse them at
-`http://localhost:9001` → bucket `otel-data`.
+After ~30 seconds, Parquet files appear in MinIO beneath the locations assigned
+to each Iceberg table. Browse them at `http://localhost:9001` in the
+`otel-data` bucket, or query the tables through Lakekeeper.
 
 To tear down (volumes are removed, clearing all stored data):
 
@@ -126,7 +126,8 @@ make down
 Data is hive-partitioned by `year/month/day/hour`. Querying with a
 partition-scoped path avoids slow S3 listing operations if there is historic
 data. This example sets today as a variable using the `current_date` for ease
-of use.
+of use. The direct paths below apply to `catalog.type: noop`; REST catalogs
+assign table locations, so clients should load the table through the catalog.
 
 ```sql
 -- Install and load extensions
@@ -236,7 +237,7 @@ exporters:
 | Mode   | Behaviour |
 |--------|-----------|
 | `noop` | Writes Parquet files to S3 only. No Iceberg metadata. Files are queryable directly via `read_parquet()` globs. |
-| `rest` | Writes Parquet files to S3, then commits them to an Iceberg REST catalog (e.g., [Lakekeeper](https://lakekeeper.io), Apache Polaris). Creates namespaces and tables on first write. |
+| `rest` | Writes Parquet files beneath catalog-assigned table locations, then commits them to an Iceberg REST catalog (e.g., [Lakekeeper](https://lakekeeper.io), Apache Polaris). Creates namespaces and tables on first write. |
 
 The dev stack uses Lakekeeper as the REST catalog. Any implementation that
 conforms to the [Iceberg REST OpenAPI spec](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml) should work.
@@ -280,6 +281,7 @@ docker build -t otelcol-iceberg .
 ```sh
 make build          # Compile
 make test           # Unit tests with race detector
+make test-integration # Integration tests with Docker
 make vet            # go vet
 make lint           # golangci-lint (must be installed)
 make fmt            # gofmt
@@ -321,17 +323,11 @@ one lands.
 
 ## Known limitations
 
-- **No integration tests.** The `//go:build integration` tag is set up but no
-  integration tests exist yet. Unit test coverage is good but the S3/catalog
-  path is only validated manually via the dev stack.
 - **No schema evolution.** If the promoted attributes config changes after
   tables are created, existing tables keep the old schema.
 - **Partition granularity is immutable.** Changing `partition.granularity` after
   tables have been created requires recreating the tables. The exporter does not
   alter existing partition specs.
-- **Partial metrics e2e coverage.** Gauge metrics are verified end-to-end.
-  Sum, histogram, exponential histogram, and summary have unit tests but no
-  e2e validation.
 - **No compaction.** The exporter writes many small files. Compaction is not
   the exporter's responsibility — it belongs to the platform layer that owns
   the Iceberg tables. Use an external process such as

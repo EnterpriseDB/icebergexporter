@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -77,10 +79,36 @@ func (f *S3FileIO) fullKey(path string) string {
 	return f.prefix + "/" + path
 }
 
+func (f *S3FileIO) resolveObject(path string) (string, string, error) {
+	if !strings.Contains(path, "://") {
+		return f.bucket, f.fullKey(path), nil
+	}
+
+	location, err := url.Parse(path)
+	if err != nil {
+		return "", "", fmt.Errorf("parse object URI %q: %w", path, err)
+	}
+	if location.Scheme != "s3" || location.Host == "" {
+		return "", "", fmt.Errorf("unsupported object URI %q", path)
+	}
+	if location.Host != f.bucket {
+		return "", "", fmt.Errorf("object URI bucket %q does not match configured bucket %q", location.Host, f.bucket)
+	}
+	key := strings.TrimPrefix(location.Path, "/")
+	if key == "" {
+		return "", "", fmt.Errorf("object URI %q has no key", path)
+	}
+	return location.Host, key, nil
+}
+
 func (f *S3FileIO) Write(ctx context.Context, path string, data []byte) error {
-	_, err := f.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(f.bucket),
-		Key:    aws.String(f.fullKey(path)),
+	bucket, key, err := f.resolveObject(path)
+	if err != nil {
+		return err
+	}
+	_, err = f.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
 		Body:   bytes.NewReader(data),
 	})
 	if err != nil {
@@ -90,9 +118,13 @@ func (f *S3FileIO) Write(ctx context.Context, path string, data []byte) error {
 }
 
 func (f *S3FileIO) Read(ctx context.Context, path string) ([]byte, error) {
+	bucket, key, err := f.resolveObject(path)
+	if err != nil {
+		return nil, err
+	}
 	out, err := f.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(f.bucket),
-		Key:    aws.String(f.fullKey(path)),
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("s3 get %s: %w", path, err)
@@ -123,9 +155,13 @@ func (f *S3FileIO) List(ctx context.Context, prefix string) ([]string, error) {
 }
 
 func (f *S3FileIO) Delete(ctx context.Context, path string) error {
-	_, err := f.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(f.bucket),
-		Key:    aws.String(f.fullKey(path)),
+	bucket, key, err := f.resolveObject(path)
+	if err != nil {
+		return err
+	}
+	_, err = f.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
 	})
 	if err != nil {
 		return fmt.Errorf("s3 delete %s: %w", path, err)
@@ -134,5 +170,8 @@ func (f *S3FileIO) Delete(ctx context.Context, path string) error {
 }
 
 func (f *S3FileIO) URI(path string) string {
+	if strings.HasPrefix(path, "s3://") {
+		return path
+	}
 	return fmt.Sprintf("s3://%s/%s", f.bucket, f.fullKey(path))
 }

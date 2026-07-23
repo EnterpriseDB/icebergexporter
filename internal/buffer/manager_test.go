@@ -261,6 +261,111 @@ func TestManagerWithDiskStorage(t *testing.T) {
 	}
 }
 
+func TestManagerStopReleasesDiskStorage(t *testing.T) {
+	dir := t.TempDir()
+	failErr := errors.New("synthetic flush failure")
+	failingFlush := func(_ context.Context, _ string, _ []arrow.RecordBatch, _ int64) (int64, error) {
+		return 0, failErr
+	}
+	opts := ManagerOptions{
+		FlushInterval: time.Hour,
+		Storage:       StorageOptions{Type: StorageDisk, Path: dir},
+	}
+
+	first, err := NewManager(opts, failingFlush, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatalf("create first manager: %v", err)
+	}
+	if err := first.Start(); err != nil {
+		t.Fatalf("start first manager: %v", err)
+	}
+	firstRecord := makeTestRecord(3)
+	defer firstRecord.Release()
+	if err := first.Add(context.Background(), "otel_traces", firstRecord); err != nil {
+		t.Fatalf("add to first manager: %v", err)
+	}
+	if err := first.Stop(context.Background()); !errors.Is(err, failErr) {
+		t.Fatalf("stop first manager error = %v, want %v", err, failErr)
+	}
+
+	var flushedRows int64
+	successfulFlush := func(_ context.Context, _ string, _ []arrow.RecordBatch, rows int64) (int64, error) {
+		flushedRows += rows
+		return rows * 50, nil
+	}
+	second, err := NewManager(opts, successfulFlush, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatalf("create second manager: %v", err)
+	}
+	if err := second.Start(); err != nil {
+		t.Fatalf("start second manager: %v", err)
+	}
+	secondRecord := makeTestRecord(2)
+	defer secondRecord.Release()
+	if err := second.Add(context.Background(), "otel_traces", secondRecord); err != nil {
+		t.Fatalf("add to second manager: %v", err)
+	}
+	if err := second.Stop(context.Background()); err != nil {
+		t.Fatalf("stop second manager: %v", err)
+	}
+	if flushedRows != 5 {
+		t.Fatalf("flushed rows = %d, want 5", flushedRows)
+	}
+}
+
+func TestManagerStartRecoversDiskStorageWithoutAdd(t *testing.T) {
+	dir := t.TempDir()
+	failErr := errors.New("synthetic flush failure")
+	opts := ManagerOptions{
+		FlushInterval: time.Hour,
+		Storage:       StorageOptions{Type: StorageDisk, Path: dir},
+	}
+
+	first, err := NewManager(opts, func(_ context.Context, _ string, _ []arrow.RecordBatch, _ int64) (int64, error) {
+		return 0, failErr
+	}, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatalf("create first manager: %v", err)
+	}
+	if err := first.Start(); err != nil {
+		t.Fatalf("start first manager: %v", err)
+	}
+	rec := makeTestRecord(3)
+	defer rec.Release()
+	if err := first.Add(context.Background(), "otel_traces", rec); err != nil {
+		t.Fatalf("add to first manager: %v", err)
+	}
+	if err := first.Stop(context.Background()); !errors.Is(err, failErr) {
+		t.Fatalf("stop first manager error = %v, want %v", err, failErr)
+	}
+
+	flushed := make(chan int64, 1)
+	opts.FlushInterval = 10 * time.Millisecond
+	opts.RecoveryTables = []string{"otel_traces"}
+	second, err := NewManager(opts, func(_ context.Context, _ string, _ []arrow.RecordBatch, rows int64) (int64, error) {
+		flushed <- rows
+		return rows * 50, nil
+	}, zaptest.NewLogger(t))
+	if err != nil {
+		t.Fatalf("create recovering manager: %v", err)
+	}
+	if err := second.Start(); err != nil {
+		t.Fatalf("start recovering manager: %v", err)
+	}
+
+	select {
+	case rows := <-flushed:
+		if rows != 3 {
+			t.Fatalf("recovered rows = %d, want 3", rows)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for recovered rows to flush")
+	}
+	if err := second.Stop(context.Background()); err != nil {
+		t.Fatalf("stop recovering manager: %v", err)
+	}
+}
+
 func TestManagerStartIsIdempotent(t *testing.T) {
 	flushFn := func(_ context.Context, _ string, _ []arrow.RecordBatch, _ int64) (int64, error) {
 		return 0, nil

@@ -9,10 +9,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// DataFilePath generates a Hive-style partition path for a data file.
-// Format: {table}/data/{hivePath}/{uuid}.parquet
-func DataFilePath(table, hivePath string) string {
-	return fmt.Sprintf("%s/data/%s/%s.parquet", table, hivePath, uuid.New().String())
+// DataFilePath generates a Hive-style partition path under a table name or
+// catalog-managed table location.
+// Format: {tableRoot}/data/{hivePath}/{uuid}.parquet
+func DataFilePath(tableRoot, hivePath string) string {
+	return fmt.Sprintf("%s/data/%s/%s.parquet", tableRoot, hivePath, uuid.New().String())
 }
 
 // MetadataPath generates a path for table metadata.

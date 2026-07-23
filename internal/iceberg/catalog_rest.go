@@ -5,6 +5,7 @@ package iceberg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -110,20 +111,20 @@ func (c *RESTCatalog) EnsureNamespace(ctx context.Context, namespace string) err
 	return nil
 }
 
-func (c *RESTCatalog) EnsureTable(ctx context.Context, namespace, tableName string, schema *arrowlib.Schema) error {
+func (c *RESTCatalog) EnsureTable(ctx context.Context, namespace, tableName string, schema *arrowlib.Schema) (string, error) {
 	key := c.tableKey(namespace, tableName)
 
 	c.mu.RLock()
-	_, exists := c.tables[key]
+	tbl, exists := c.tables[key]
 	c.mu.RUnlock()
 	if exists {
-		return nil
+		return tbl.Location(), nil
 	}
 
 	// Convert Arrow schema to Iceberg schema
 	icebergSchema, err := icebergtable.ArrowSchemaToIcebergWithFreshIDs(schema, false)
 	if err != nil {
-		return fmt.Errorf("converting Arrow schema to Iceberg: %w", err)
+		return "", fmt.Errorf("converting Arrow schema to Iceberg: %w", err)
 	}
 
 	// Create partition spec for time-based partitioning on time columns
@@ -134,7 +135,7 @@ func (c *RESTCatalog) EnsureTable(ctx context.Context, namespace, tableName stri
 		opts = append(opts, catalog.WithPartitionSpec(partSpec))
 	}
 
-	tbl, err := c.inner.CreateTable(ctx,
+	tbl, err = c.inner.CreateTable(ctx,
 		icebergtable.Identifier{namespace, tableName},
 		icebergSchema,
 		opts...,
@@ -143,17 +144,17 @@ func (c *RESTCatalog) EnsureTable(ctx context.Context, namespace, tableName stri
 		if isAlreadyExists(err) {
 			tbl, err = c.inner.LoadTable(ctx, icebergtable.Identifier{namespace, tableName})
 			if err != nil {
-				return fmt.Errorf("loading existing table %s.%s: %w", namespace, tableName, err)
+				return "", fmt.Errorf("loading existing table %s.%s: %w", namespace, tableName, err)
 			}
 		} else {
-			return fmt.Errorf("creating table %s.%s: %w", namespace, tableName, err)
+			return "", fmt.Errorf("creating table %s.%s: %w", namespace, tableName, err)
 		}
 	}
 
 	c.mu.Lock()
 	c.tables[key] = tbl
 	c.mu.Unlock()
-	return nil
+	return tbl.Location(), nil
 }
 
 func (c *RESTCatalog) AppendDataFiles(ctx context.Context, namespace, tableName string, files []DataFile) error {
@@ -169,16 +170,48 @@ func (c *RESTCatalog) AppendDataFiles(ctx context.Context, namespace, tableName 
 		return fmt.Errorf("table %s.%s not found in cache; call EnsureTable first", namespace, tableName)
 	}
 
-	// Get the partition spec from table metadata
-	spec := tbl.Metadata().PartitionSpec()
+	identifier := icebergtable.Identifier{namespace, tableName}
+	const maxCommitAttempts = 4
+	for attempt := 0; ; attempt++ {
+		newTbl, err := c.appendDataFiles(ctx, tbl, namespace, tableName, files)
+		if err == nil {
+			c.mu.Lock()
+			c.tables[key] = newTbl
+			c.mu.Unlock()
+			return nil
+		}
+		// A REST 409 is an optimistic commit conflict. Reload the current
+		// snapshot and rebuild the transaction around the same data files.
+		if !errors.Is(err, rest.ErrCommitFailed) || attempt+1 >= maxCommitAttempts {
+			return err
+		}
 
-	// Build iceberg-go DataFile objects from our DataFile structs.
+		backoff := time.Duration(1<<attempt) * 10 * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		tbl, err = c.inner.LoadTable(ctx, identifier)
+		if err != nil {
+			return fmt.Errorf("refreshing table %s.%s after commit conflict: %w", namespace, tableName, err)
+		}
+	}
+}
+
+func (c *RESTCatalog) appendDataFiles(
+	ctx context.Context,
+	tbl *icebergtable.Table,
+	namespace string,
+	tableName string,
+	files []DataFile,
+) (*icebergtable.Table, error) {
+	spec := tbl.Metadata().PartitionSpec()
 	icebergFiles := make([]iceberggo.DataFile, 0, len(files))
 	for _, df := range files {
-		// Compute partition data for the time transform.
 		partData, err := partitionDataFromValues(spec, df.PartitionValues, c.granularity)
 		if err != nil {
-			return fmt.Errorf("computing partition data for %s: %w", df.Path, err)
+			return nil, fmt.Errorf("computing partition data for %s: %w", df.Path, err)
 		}
 
 		builder, err := iceberggo.NewDataFileBuilder(
@@ -193,29 +226,20 @@ func (c *RESTCatalog) AppendDataFiles(ctx context.Context, namespace, tableName 
 			df.FileSizeBytes,
 		)
 		if err != nil {
-			return fmt.Errorf("building data file for %s: %w", df.Path, err)
+			return nil, fmt.Errorf("building data file for %s: %w", df.Path, err)
 		}
-
 		icebergFiles = append(icebergFiles, builder.Build())
 	}
 
-	// Commit via transaction
 	txn := tbl.NewTransaction()
 	if err := txn.AddDataFiles(ctx, icebergFiles, nil); err != nil {
-		return fmt.Errorf("adding data files to %s.%s: %w", namespace, tableName, err)
+		return nil, fmt.Errorf("adding data files to %s.%s: %w", namespace, tableName, err)
 	}
-
 	newTbl, err := txn.Commit(ctx)
 	if err != nil {
-		return fmt.Errorf("committing transaction to %s.%s: %w", namespace, tableName, err)
+		return nil, fmt.Errorf("committing transaction to %s.%s: %w", namespace, tableName, err)
 	}
-
-	// Update cached table reference with new metadata
-	c.mu.Lock()
-	c.tables[key] = newTbl
-	c.mu.Unlock()
-
-	return nil
+	return newTbl, nil
 }
 
 func (c *RESTCatalog) Close() error {

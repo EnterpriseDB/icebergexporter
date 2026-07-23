@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 
+	iarrow "github.com/enterprisedb/icebergexporter/internal/arrow"
 	"github.com/enterprisedb/icebergexporter/internal/metadata"
 )
 
@@ -37,7 +38,7 @@ func createTracesExporter(
 	cfg component.Config,
 ) (exporter.Traces, error) {
 	oCfg := cfg.(*Config)
-	exp := newExporter(oCfg, set.TelemetrySettings)
+	exp := newExporter(oCfg, set.TelemetrySettings, iarrow.TableTraces)
 	return exporterhelper.NewTraces(
 		ctx, set, cfg,
 		exp.consumeTraces,
@@ -52,7 +53,13 @@ func createMetricsExporter(
 	cfg component.Config,
 ) (exporter.Metrics, error) {
 	oCfg := cfg.(*Config)
-	exp := newExporter(oCfg, set.TelemetrySettings)
+	exp := newExporter(oCfg, set.TelemetrySettings,
+		iarrow.TableGauge,
+		iarrow.TableSum,
+		iarrow.TableHistogram,
+		iarrow.TableExpHistogram,
+		iarrow.TableSummary,
+	)
 	return exporterhelper.NewMetrics(
 		ctx, set, cfg,
 		exp.consumeMetrics,
@@ -67,7 +74,7 @@ func createLogsExporter(
 	cfg component.Config,
 ) (exporter.Logs, error) {
 	oCfg := cfg.(*Config)
-	exp := newExporter(oCfg, set.TelemetrySettings)
+	exp := newExporter(oCfg, set.TelemetrySettings, iarrow.TableLogs)
 	return exporterhelper.NewLogs(
 		ctx, set, cfg,
 		exp.consumeLogs,

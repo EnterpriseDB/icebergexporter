@@ -172,6 +172,15 @@ func (b *SignalBuffer) IsEmpty() bool {
 	return b.store.IsEmpty()
 }
 
+func (b *SignalBuffer) close() {
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.store.Close()
+}
+
 // calibrate updates the bytes-per-row estimate from actual Parquet output size.
 // Internal — invoked by FlushVia after a successful op.
 func (b *SignalBuffer) calibrate(parquetBytes int64, rows int64) {

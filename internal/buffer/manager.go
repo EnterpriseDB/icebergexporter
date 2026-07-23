@@ -58,6 +58,11 @@ type ManagerOptions struct {
 	// Storage selects the per-table store backend.
 	Storage StorageOptions
 
+	// RecoveryTables lists tables whose disk-backed stores are opened during
+	// Start so pending records can flush without waiting for a new Add. It is
+	// ignored for memory-backed storage.
+	RecoveryTables []string
+
 	// Allocator is the Arrow memory allocator used by disk-backed stores
 	// when reading records back from IPC streams. Optional; defaults to
 	// memory.DefaultAllocator.
@@ -130,7 +135,18 @@ func validateOptions(opts ManagerOptions) error {
 // error (or nil) without re-registering or re-spawning.
 func (m *Manager) Start() error {
 	m.startOnce.Do(func() {
+		if m.opts.Storage.Type == StorageDisk {
+			for _, table := range m.opts.RecoveryTables {
+				if _, err := m.getOrCreateBuffer(table); err != nil {
+					m.closeAll()
+					m.startErr = fmt.Errorf("recover table %q: %w", table, err)
+					return
+				}
+			}
+		}
+
 		if err := m.registerTelemetryCallbacks(); err != nil {
+			m.closeAll()
 			// Best-effort cleanup of partial registrations: Telemetry's
 			// Shutdown unregisters whatever did register. Caller is expected
 			// to invoke that on the TelemetryBuilder when the exporter
@@ -152,7 +168,9 @@ func (m *Manager) Start() error {
 	return m.startErr
 }
 
-// Stop cancels the background flush goroutine, then drains all buffers.
+// Stop cancels the background flush goroutine, drains all buffers, then closes
+// their stores. Stores are closed even when the final drain fails so disk
+// locks are released and pending files can be recovered by a new manager.
 // Idempotent — subsequent calls return the first call's error without
 // re-cancelling or re-draining. Telemetry callbacks remain registered until
 // the TelemetryBuilder is shut down by its owner (typically the exporter).
@@ -163,6 +181,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 			<-m.done
 		}
 		m.stopErr = m.flushAll(ctx)
+		m.closeAll()
 	})
 	return m.stopErr
 }
@@ -308,6 +327,19 @@ func (m *Manager) flushAll(ctx context.Context) error {
 		}
 	}
 	return lastErr
+}
+
+func (m *Manager) closeAll() {
+	m.mu.RLock()
+	buffers := make([]*SignalBuffer, 0, len(m.buffers))
+	for _, buf := range m.buffers {
+		buffers = append(buffers, buf)
+	}
+	m.mu.RUnlock()
+
+	for _, buf := range buffers {
+		buf.close()
+	}
 }
 
 func (m *Manager) flushLoop(ctx context.Context) {

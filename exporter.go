@@ -24,6 +24,7 @@ type icebergExporter struct {
 	cfg       *Config
 	logger    *zap.Logger
 	telemetry component.TelemetrySettings
+	tables    []string
 
 	tracesConv  *iarrow.TracesConverter
 	logsConv    *iarrow.LogsConverter
@@ -35,11 +36,12 @@ type icebergExporter struct {
 	tb        *metadata.TelemetryBuilder
 }
 
-func newExporter(cfg *Config, telemetry component.TelemetrySettings) *icebergExporter {
+func newExporter(cfg *Config, telemetry component.TelemetrySettings, tables ...string) *icebergExporter {
 	return &icebergExporter{
 		cfg:       cfg,
 		logger:    telemetry.Logger,
 		telemetry: telemetry,
+		tables:    tables,
 	}
 }
 
@@ -116,8 +118,9 @@ func (e *icebergExporter) start(ctx context.Context, host component.Host) error 
 
 	// Create buffer manager
 	bufMgr, err := buffer.NewManager(buffer.ManagerOptions{
-		MaxSizeBytes:  int64(e.cfg.Buffer.MaxSize),
-		FlushInterval: e.cfg.Buffer.FlushInterval,
+		MaxSizeBytes:   int64(e.cfg.Buffer.MaxSize),
+		FlushInterval:  e.cfg.Buffer.FlushInterval,
+		RecoveryTables: e.tables,
 		Storage: buffer.StorageOptions{
 			Type: buffer.StorageType(e.cfg.Buffer.Storage.Type),
 			Path: e.cfg.Buffer.Storage.Path,

@@ -21,8 +21,8 @@ func (c *NoopCatalog) EnsureNamespace(_ context.Context, _ string) error {
 	return nil
 }
 
-func (c *NoopCatalog) EnsureTable(_ context.Context, _, _ string, _ *arrowlib.Schema) error {
-	return nil
+func (c *NoopCatalog) EnsureTable(_ context.Context, _, _ string, _ *arrowlib.Schema) (string, error) {
+	return "", nil
 }
 
 func (c *NoopCatalog) AppendDataFiles(_ context.Context, _, _ string, _ []DataFile) error {

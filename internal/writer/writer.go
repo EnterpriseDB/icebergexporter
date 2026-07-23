@@ -80,12 +80,16 @@ func (w *Writer) Flush(ctx context.Context, table string, records []arrowlib.Rec
 		return 0, nil
 	}
 
-	// Ensure the table exists in the catalog
+	// Ensure the table exists in the catalog and use its managed location for
+	// data files. This keeps files inside the scope of catalog-vended credentials.
+	tableLocation := ""
 	if schema, ok := w.schemas[table]; ok {
 		if err := w.catalog.EnsureNamespace(ctx, w.namespace); err != nil {
 			return 0, fmt.Errorf("ensuring namespace: %w", err)
 		}
-		if err := w.catalog.EnsureTable(ctx, w.namespace, table, schema); err != nil {
+		var err error
+		tableLocation, err = w.catalog.EnsureTable(ctx, w.namespace, table, schema)
+		if err != nil {
 			return 0, fmt.Errorf("ensuring table %s: %w", table, err)
 		}
 	}
@@ -123,7 +127,11 @@ func (w *Writer) Flush(ctx context.Context, table string, records []arrowlib.Rec
 			return totalBytes, fmt.Errorf("writing parquet for partition %s: %w", part.Key.HivePath(), err)
 		}
 
-		path := iceberg.DataFilePath(table, part.Key.HivePath())
+		pathRoot := table
+		if tableLocation != "" {
+			pathRoot = tableLocation
+		}
+		path := iceberg.DataFilePath(pathRoot, part.Key.HivePath())
 		if err := w.fileIO.Write(ctx, path, data); err != nil {
 			return totalBytes, fmt.Errorf("uploading to S3 %s: %w", path, err)
 		}
